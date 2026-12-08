@@ -1,5 +1,7 @@
 # Synergy Mill door
 
+![Plate on the receiving stile, with the arm, limit switch, D1 mini, and relay](preview.png)
+
 Printed plate and ESP8266 firmware for the front door at Synergy Mill.
 
 The plate sticks to the outside face of the leaf that receives the lock. A stainless strip hangs in the gap between the doors. The door's tongue flips up through that gap and lifts the strip. A limit switch reads that position. A Wemos D1 mini posts to Slack when the door locks or unlocks, and a relay follows the switch to turn the lights on and off.
