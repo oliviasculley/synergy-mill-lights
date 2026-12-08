@@ -1,12 +1,26 @@
-#include <WiFi.h>
+#include <ESP8266WiFi.h>
 #include <WiFiClientSecure.h>
-#include <HTTPClient.h>
+#include <ESP8266HTTPClient.h>
 #include <ArduinoJson.h>
-#include <WebServer.h>
-#include <ESPmDNS.h>
-#include <Update.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <Updater.h>
 
-#define DOOR_SWITCH_PIN 15
+// Wemos D1 mini. In the IDE pick "LOLIN(WEMOS) D1 R2 & mini".
+// D1 is GPIO5. D2 is GPIO4. Neither pin is a boot strap.
+#ifndef D1
+#define D1 5
+#endif
+#ifndef D2
+#define D2 4
+#endif
+
+// Limit switch closes to ground. Internal pull-up makes the open pin HIGH.
+// LOW means the tongue is up and holding the feeler.
+#define DOOR_SWITCH_PIN D1
+// Relay module jumper on H. DC+ is the D1 mini 5V pin, DC- is GND.
+// HIGH is 3.3 V and turns the coil on. LOW leaves it off.
+#define RELAY_PIN D2
 
 const char* host = "REPLACE_ME";
 const char* ssid = "REPLACE_ME";
@@ -19,10 +33,11 @@ int doorSwitch = HIGH;
 int lastReading = HIGH;
 int doorState = 0;
 unsigned long lastDebounceTime = 0;
-const unsigned long debounceDelay = 100;
+unsigned long lastWifiTry = 0;
+const unsigned long debounceDelay = 500;
 bool authenticated = false;
 
-WebServer server(80);
+ESP8266WebServer server(80);
 
 /*
  * Login page
@@ -33,7 +48,7 @@ const char* loginIndex =
   "<table width='20%' bgcolor='A09F9F' align='center'>"
   "<tr>"
   "<td colspan=2>"
-  "<center><font size=4><b>ESP32 Login Page</b></font></center>"
+  "<center><font size=4><b>Door ESP8266</b></font></center>"
   "<br>"
   "</td>"
   "</tr>"
@@ -47,6 +62,7 @@ const char* loginIndex =
   "</tr>"
   "<tr>"
   "<td><input type='submit' value='Login'></td>"
+  "<td></td>"
   "</tr>"
   "</table>"
   "</form>";
@@ -92,42 +108,65 @@ const char* serverIndex =
   "});"
   "</script>";
 
+// Tongue up (switch closed) energizes the relay. Released leaves it off.
+void setRelayForSwitch(int reading) {
+  digitalWrite(RELAY_PIN, reading == LOW ? HIGH : LOW);
+}
+
+void connectWifi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting");
+  unsigned long started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("");
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Connected to ");
+    Serial.println(ssid);
+    Serial.print("IP address: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("WiFi not up yet. Switch and relay still run.");
+  }
+}
+
 /*
  * setup function
  */
 void setup(void) {
   Serial.begin(115200);
 
-  // Connect to WiFi network
-  WiFi.begin(ssid, password);
-  Serial.println("");
+  // Drive the relay off before the pin can float the opto input.
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+  pinMode(DOOR_SWITCH_PIN, INPUT_PULLUP);
+  delay(20);
+  doorSwitch = digitalRead(DOOR_SWITCH_PIN);
+  lastReading = doorSwitch;
+  // doorState 0 is locked (tongue up). 1 is unlocked. Match it now so boot
+  // does not send a Slack message for a state that was already true.
+  doorState = (doorSwitch == LOW) ? 0 : 1;
+  setRelayForSwitch(doorSwitch);
+  Serial.print("Switch ");
+  Serial.print(doorSwitch == LOW ? "LOW tongue up" : "HIGH tongue down");
+  Serial.print(", relay ");
+  Serial.println(doorSwitch == LOW ? "ON" : "OFF");
 
-  // Wait for connection
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+  connectWifi();
+
+  if (MDNS.begin(host)) {
+    Serial.println("mDNS responder started");
+  } else {
+    Serial.println("Error setting up MDNS responder");
   }
-  Serial.println("");
-  Serial.print("Connected to ");
-  Serial.println(ssid);
-  Serial.print("IP address: ");
-  Serial.println(WiFi.localIP());
 
-  /*use mdns for host name resolution*/
-  if (!MDNS.begin(host)) {  //http://esp32.local
-    Serial.println("Error setting up MDNS responder!");
-    while (1) {
-      delay(1000);
-    }
-  }
-  Serial.println("mDNS responder started");
-
-  /*return index page which is stored in loginIndex */
   server.on("/", HTTP_GET, []() {
     server.sendHeader("Connection", "close");
     server.send(200, "text/html", loginIndex);
   });
-  /* server-side authentication */
   server.on("/login", HTTP_POST, []() {
     if (server.arg("userid") == otaUser && server.arg("pwd") == otaPassword) {
       authenticated = true;
@@ -145,7 +184,6 @@ void setup(void) {
     server.sendHeader("Connection", "close");
     server.send(200, "text/html", serverIndex);
   });
-  /*handling uploading firmware file */
   server.on(
     "/update", HTTP_POST, []() {
       if (!authenticated) {
@@ -154,6 +192,7 @@ void setup(void) {
       }
       server.sendHeader("Connection", "close");
       server.send(200, "text/plain", (Update.hasError()) ? "FAIL" : "OK");
+      delay(200);
       ESP.restart();
     },
     []() {
@@ -163,7 +202,9 @@ void setup(void) {
       HTTPUpload& upload = server.upload();
       if (upload.status == UPLOAD_FILE_START) {
         Serial.printf("Update: %s\n", upload.filename.c_str());
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+        // ESP8266 has no UPDATE_SIZE_UNKNOWN. Leave one sector and align.
+        size_t sketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+        if (!Update.begin(sketchSpace)) {
           Update.printError(Serial);
         }
       } else if (upload.status == UPLOAD_FILE_WRITE) {
@@ -180,60 +221,42 @@ void setup(void) {
     });
   server.begin();
   Serial.println("Server started");
-
-  // initialize pins
-  pinMode(DOOR_SWITCH_PIN, INPUT_PULLUP);
-  Serial.println("Pins initialized");
-
-  sendSlackMessage("The front door circuit just restarted!");
 }
 
 void sendSlackMessage(String message) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Slack skipped, WiFi down");
+    return;
+  }
+
   WiFiClientSecure client;
   client.setInsecure();
-  
-  HTTPClient http;
 
-  // Prepare message
-  DynamicJsonDocument doc(2048);
+  HTTPClient http;
+  JsonDocument doc;
   doc["text"] = message;
 
-  // Serialize Message
   String json;
   serializeJson(doc, json);
 
-  // Send request
   http.begin(client, slackWebhook);
   http.addHeader("Content-Type", "application/json");
-  http.POST(json);
-
-  // Print the response
-  Serial.println(http.getString());
-
-  // Disconnect
+  int code = http.POST(json);
+  Serial.print("Slack ");
+  Serial.println(code);
   http.end();
 }
 
 void loop(void) {
   server.handleClient();
+  MDNS.update();
 
-  // Reconnect WiFi if disconnected
-  if (WiFi.status() != WL_CONNECTED) {
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiTry > 10000) {
+    lastWifiTry = millis();
     Serial.println("WiFi disconnected, reconnecting...");
     WiFi.reconnect();
-    unsigned long reconnectStart = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - reconnectStart < 10000) {
-      delay(500);
-      Serial.print(".");
-    }
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.println("\nReconnected to WiFi");
-    } else {
-      Serial.println("\nReconnection failed, will retry next loop");
-    }
   }
 
-  // read from door switch with debouncing
   int reading = digitalRead(DOOR_SWITCH_PIN);
 
   if (reading != lastReading) {
@@ -242,19 +265,19 @@ void loop(void) {
 
   if ((millis() - lastDebounceTime) > debounceDelay && reading != doorSwitch) {
     doorSwitch = reading;
+    setRelayForSwitch(doorSwitch);
 
     if (doorSwitch == HIGH && doorState == 0) {
       doorState = 1;
-      Serial.println("door was UNLOCKED");
+      Serial.println("tongue down, door UNLOCKED, relay OFF");
       sendSlackMessage("The front door was unlocked! Come on in!");
     } else if (doorSwitch == LOW && doorState == 1) {
       doorState = 0;
-      Serial.println("door was locked");
+      Serial.println("tongue up, door locked, relay ON");
       sendSlackMessage("The front door was locked, bye everyone!");
     }
   }
 
   lastReading = reading;
-
   delay(50);
 }

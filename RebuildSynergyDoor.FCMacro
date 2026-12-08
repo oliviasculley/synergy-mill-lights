@@ -1,0 +1,13 @@
+import os, sys
+candidates = [
+    '/home/default/Downloads/temp/synergy-door',
+]
+here = os.path.dirname(os.path.abspath(__file__))
+candidates.append(here)
+for path in candidates:
+    if path and path not in sys.path:
+        sys.path.insert(0, path)
+import importlib
+import tongue_model
+importlib.reload(tongue_model)
+tongue_model.rebuild(overwrite_params=False)

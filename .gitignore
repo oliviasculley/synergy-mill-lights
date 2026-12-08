@@ -1,1 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# FreeCAD backups and crash copies. The .FCStd itself stays.
+*.FCBak
+*.FCStd1
+*.FCStd2
+
+# Rebuild output. tongue_model.py writes these again.
+export/
+*.3mf
+
+# Secrets. The sketch still has the same values inline.
 .keys
+
+# Arduino build leftovers
+build/
+*.elf
+*.bin
+
+# Editor and OS junk
+*~
+*.swp
+.DS_Store
+Thumbs.db
